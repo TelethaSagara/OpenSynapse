@@ -1,6 +1,8 @@
 #if DEBUG
 using System.Text.Json;
+using Microsoft.UI.Xaml;
 using OpenSynapse.App.ViewModels;
+using OpenSynapse.App.Views;
 using OpenSynapse.Core.Diagnostics;
 using OpenSynapse.Core.Lighting;
 using OpenSynapse.Windows.Devices;
@@ -119,13 +121,62 @@ public partial class App
             await pad.RefreshAsync();
             Check(writes == atStop + 1 && effect is [0, 1, 4, 2, 40, 0] && !router.OwnedInstanceIds.Any(),
                 "Offline Stop hands the strip back when the original pad returns");
+            await CheckCoolingPadCanvasAsync(pad.CreateStudioOption(), output, Check);
             await File.WriteAllTextAsync(output, JsonSerializer.Serialize(new { status = "passed", checks }));
         }
         catch (Exception error)
         {
             await File.WriteAllTextAsync(output, JsonSerializer.Serialize(new { status = "failed", checks, error = error.ToString() }));
         }
-        finally { Exit(); }
+        finally
+        {
+            _studioScopeQaWindow?.Close();
+            Exit();
+        }
+    }
+
+    private async Task CheckCoolingPadCanvasAsync(StudioDeviceOption option, string output, Action<bool, string> check)
+    {
+        using var vm = new LightingStudioViewModel(new StudioScopeQaController(), () => [], () => [option]);
+        vm.RefreshDevices();
+        var visual = vm.DeviceVisuals.Single();
+        check(vm.DeviceVisual is { UsesSvg: true } && visual.UsesSvg &&
+            visual.Paths.All(p => p.Id != "bg") &&
+            visual.Paths.Any(p => p is { Role: StudioSvgRole.Product, Id: "Base_Fill", Fill: not null }) &&
+            visual.Paths.Single(p => p.Role == StudioSvgRole.Led).Data.Count(c => c == 'M') == 18 &&
+            visual.Layout is { MatrixRows: 1, MatrixColumns: 1, Leds.Count: 1 } &&
+            visual.Leds.Single().CenterY > visual.Height * 0.9,
+            "Packaged pad SVG maps all 18 bottom segments to one output cell");
+
+        var canvas = new StudioCanvas { Devices = [visual], RequestedTheme = ElementTheme.Dark };
+        var loaded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        canvas.Loaded += (_, _) => loaded.TrySetResult();
+        _studioScopeQaWindow = new Window { Content = canvas };
+        var window = _studioScopeQaWindow.AppWindow;
+        window.IsShownInSwitchers = false;
+        window.Move(new global::Windows.Graphics.PointInt32(-20000, -20000));
+        window.Resize(new global::Windows.Graphics.SizeInt32(1080, 840));
+        window.Show(false);
+        await loaded.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        canvas.Refresh();
+        canvas.UpdateLayout();
+        canvas.FitToView();
+        canvas.CancelPendingZoomView();
+        canvas.SetFrame([new StudioRgb(0, 255, 0)], 1, 1);
+        var first = canvas.DebugFirstLedColor;
+        canvas.SetFrame([new StudioRgb(35, 225, 130)], 1, 1);
+        canvas.SelectAll();
+        check(canvas.DebugLedCount == 1 && canvas.Selection.Count == 1 && canvas.DebugFirstLedColor != first,
+            "WinUI selects and recolours the whole strip as one zone");
+        canvas.ClearSelection();
+        await Task.Delay(150);
+        var zoom = canvas.ZoomPercent / 100;
+        var offset = canvas.DebugViewOffset;
+        check(canvas.TryGetPlacement(visual.InstanceId, out var x, out var y) &&
+            x * zoom >= offset.X && (x + visual.Width) * zoom <= offset.X + canvas.ActualWidth &&
+            y * zoom >= offset.Y && (y + visual.Height) * zoom <= offset.Y + canvas.ActualHeight,
+            "Entire cooling pad fits the Studio viewport");
+        await CaptureElementAsync(canvas, Path.ChangeExtension(output, ".png"), (int)canvas.ActualWidth, (int)canvas.ActualHeight);
     }
 }
 #endif

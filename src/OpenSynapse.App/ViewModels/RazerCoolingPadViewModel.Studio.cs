@@ -22,6 +22,10 @@ public sealed partial class RazerCoolingPadViewModel
         ? $"{StudioInstanceId}:{service.DevicePath}:{service.ProductId:X4}"
         : string.Empty;
 
+    internal StudioDeviceOption CreateStudioOption() => new(
+        Name, null, StudioInstanceId, RazerCoolingPadProtocol.ProductId, 1, 1,
+        IsSingleZone: true, Category: "coolingpad");
+
     internal StudioCoolingPadOutputRouter CreateStudioRouter(
         Func<int, int, StudioEffectInput>? inputProvider = null)
     {
