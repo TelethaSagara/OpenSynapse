@@ -12,6 +12,16 @@ public sealed record RazerCoolingPadStudioTarget(
     string DisplayName)
 {
     public ushort ProductId => Service.ProductId;
+
+    // Project selection is logical. A saved strip state belongs to one physical pad.
+    internal string? PhysicalKey => Service.PhysicalDeviceKey is { } key &&
+        (key.StartsWith("container:", StringComparison.OrdinalIgnoreCase) ||
+         key.StartsWith("usb-parent:", StringComparison.OrdinalIgnoreCase))
+        ? key : null;
+    internal string OutputKey => PhysicalKey ?? InstanceId;
+
+    internal bool Matches(RazerCoolingPadService service) => ReferenceEquals(Service, service) ||
+        PhysicalKey is { } key && StringComparer.OrdinalIgnoreCase.Equals(key, service.PhysicalDeviceKey);
 }
 
 /// <summary>The effect and brightness the pad showed before Studio took over its strip.</summary>
@@ -41,16 +51,17 @@ public sealed class StudioCoolingPadOutputRouter : IAsyncDisposable
     private readonly Func<RazerCoolingPadStudioTarget, RazerCoolingPadStudioBaseline, RazerRgb, CancellationToken, Task>
         _writeColor;
     private readonly Func<int, int, StudioEffectInput>? _inputProvider;
+    // Rediscovery can still be queued during disposal; let the managed semaphore outlive it.
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly ConcurrentDictionary<string, Output> _outputs =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly object _updateGate = new();
-    private Func<RazerCoolingPadStudioTarget, IReadOnlyList<StudioLayerRender>>? _layersForTarget;
+    private Func<RazerCoolingPadStudioTarget, IReadOnlyList<StudioLayerRender>?>? _layersForTarget;
     private StudioWorldRenderer? _world;
     private long _layersVersion;
     private HashSet<string>? _targetIds;
     private int _invalidateOutputState;
-    private int _stopped;
+    private int _stopped = 1;
     private int _disposed;
 
     public StudioCoolingPadOutputRouter(
@@ -73,8 +84,16 @@ public sealed class StudioCoolingPadOutputRouter : IAsyncDisposable
     /// <summary>Raised off the UI thread when the pad cannot be returned to its own effect.</summary>
     public event Action<string, Exception>? RestoreFailed;
 
-    public IReadOnlyCollection<string> OwnedInstanceIds =>
-        _outputs.Where(pair => pair.Value.Touched).Select(pair => pair.Key).ToArray();
+    internal Action? OwnershipChanged { get; init; }
+    internal bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+    internal bool Owns(RazerCoolingPadService service) =>
+        _outputs.Any(pair => pair.Value.Touched && pair.Value.Target.Matches(service));
+
+    internal bool NeedsRestore(string id) => Volatile.Read(ref _stopped) != 0 || !IsSelected(id);
+
+    public IReadOnlyCollection<string> OwnedInstanceIds => _outputs.Values
+        .Where(output => output.Touched).Select(output => output.Target.InstanceId)
+        .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
 
     /// <summary>Attaches the shared world canvas; without it the per-device renderer is used.</summary>
     public void AttachWorld(StudioWorldRenderer world) =>
@@ -100,11 +119,7 @@ public sealed class StudioCoolingPadOutputRouter : IAsyncDisposable
         try
         {
             Volatile.Write(ref _targetIds, selected);
-            var targets = _targets();
-            foreach (var key in _outputs.Keys.Where(key => !IsSelected(key)).ToArray())
-            {
-                await RestoreOutputAsync(key, FindTarget(targets, key), cancellationToken).ConfigureAwait(false);
-            }
+            await RestorePendingAsync(_targets(), cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -114,41 +129,19 @@ public sealed class StudioCoolingPadOutputRouter : IAsyncDisposable
 
     private bool IsSelected(string id) => Volatile.Read(ref _targetIds)?.Contains(id) ?? true;
 
-    private static RazerCoolingPadStudioTarget? FindTarget(
-        IEnumerable<RazerCoolingPadStudioTarget> targets, string instanceId) =>
-        targets.FirstOrDefault(target =>
-            string.Equals(target.InstanceId, instanceId, StringComparison.OrdinalIgnoreCase));
+    private bool IsCurrent(RazerCoolingPadStudioTarget target) => !target.Service.LightingRetired &&
+        _targets().Any(live => ReferenceEquals(live.Service, target.Service) &&
+            StringComparer.OrdinalIgnoreCase.Equals(live.InstanceId, target.InstanceId));
 
-    /// <summary>
-    /// Reconciles the router with the live pad, restoring outputs that left the
-    /// selection. A new service object means the endpoint was rediscovered, so
-    /// its stale baseline is discarded and the next frame captures a fresh one.
-    /// </summary>
+    /// <summary>Retry hand-back on rediscovery, including a Stop while the pad was offline.</summary>
     public async Task<bool> RefreshAsync(CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        cancellationToken.ThrowIfCancellationRequested();
-        var targets = _targets();
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            foreach (var (key, output) in _outputs.ToArray())
-            {
-                var target = FindTarget(targets, key);
-                if (target is null)
-                {
-                    if (!IsSelected(key))
-                        await RestoreOutputAsync(key, null, cancellationToken).ConfigureAwait(false);
-                    continue;
-                }
-                if (!ReferenceEquals(output.Service, target.Service))
-                {
-                    _outputs.TryRemove(key, out _);
-                    continue;
-                }
-                if (!IsSelected(key))
-                    await RestoreOutputAsync(key, target, cancellationToken).ConfigureAwait(false);
-            }
+            if (IsDisposed) return false;
+            var targets = _targets();
+            await RestorePendingAsync(targets, cancellationToken).ConfigureAwait(false);
             return targets.Any(target => IsSelected(target.InstanceId));
         }
         finally
@@ -158,7 +151,7 @@ public sealed class StudioCoolingPadOutputRouter : IAsyncDisposable
     }
 
     /// <summary>Replaces the per-device layer builder and re-arms a stopped router.</summary>
-    public void Update(Func<RazerCoolingPadStudioTarget, IReadOnlyList<StudioLayerRender>> layersForTarget)
+    public void Update(Func<RazerCoolingPadStudioTarget, IReadOnlyList<StudioLayerRender>?> layersForTarget)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentNullException.ThrowIfNull(layersForTarget);
@@ -193,7 +186,7 @@ public sealed class StudioCoolingPadOutputRouter : IAsyncDisposable
             var targets = GetTargets();
             if (targets.Count == 0) return false;
 
-            Func<RazerCoolingPadStudioTarget, IReadOnlyList<StudioLayerRender>>? layersForTarget;
+            Func<RazerCoolingPadStudioTarget, IReadOnlyList<StudioLayerRender>?>? layersForTarget;
             long layersVersion;
             lock (_updateGate)
             {
@@ -205,36 +198,33 @@ public sealed class StudioCoolingPadOutputRouter : IAsyncDisposable
             var worldGeneration = _world?.Generation ?? 0;
             foreach (var target in targets)
             {
-                _outputs.TryGetValue(target.InstanceId, out var output);
-                if (output is not null && !ReferenceEquals(output.Service, target.Service))
-                {
-                    _outputs.TryRemove(target.InstanceId, out _);
-                    output = null;
-                }
+                _outputs.TryGetValue(target.OutputKey, out var output);
                 if (output is not null && output.Source is not StudioWorldDeviceFrameSource &&
                     _world?.Canvas?.HasDevice(target.InstanceId) != true)
                     output.WorldGeneration = worldGeneration;
-                if (output is null || output.WorldGeneration != worldGeneration)
+                if (output is null || !ReferenceEquals(output.Target.Service, target.Service) ||
+                    output.WorldGeneration != worldGeneration)
                 {
                     var previous = output;
                     var source = _world?.CreateSource(target.InstanceId, 1, 1, 1, 1, null)
                         ?? new StudioDeviceFrameSource(1, 1, _inputProvider);
-                    output = new Output(source, target.Service)
+                    output = new Output(source, target)
                     {
                         WorldGeneration = worldGeneration,
                     };
-                    if (previous is not null && ReferenceEquals(previous.Service, target.Service))
+                    if (previous is { Touched: true } && previous.Target.Matches(target.Service))
                     {
                         output.Baseline = previous.Baseline;
-                        output.BaselineCaptured = previous.BaselineCaptured;
-                        output.Touched = previous.Touched;
+                        output.Touched = true;
                     }
-                    _outputs[target.InstanceId] = output;
+                    _outputs[target.OutputKey] = output;
                 }
 
                 if (output.LayersVersion != layersVersion)
                 {
-                    output.Source.Update(layersForTarget?.Invoke(target) ?? []);
+                    // Other routes can start the pump before this pad has a snapshot.
+                    if (layersForTarget?.Invoke(target) is not { } layers) continue;
+                    output.Source.Update(layers);
                     output.LayersVersion = layersVersion;
                 }
 
@@ -251,25 +241,22 @@ public sealed class StudioCoolingPadOutputRouter : IAsyncDisposable
 
                 output.Attempted = true;
                 output.LastAttemptTimestamp = now;
-                if (!output.BaselineCaptured)
-                {
-                    try
-                    {
-                        output.Baseline = await _captureBaseline(target, cancellationToken).ConfigureAwait(false);
-                        output.BaselineCaptured = true;
-                    }
-                    catch (Exception exception) when (IsWriteFailure(exception))
-                    {
-                        WriteFailed?.Invoke(target.DisplayName, exception);
-                        continue;
-                    }
-                }
-
                 try
                 {
-                    output.Touched = true;
-                    await _writeColor(target, output.Baseline!, color, cancellationToken).ConfigureAwait(false);
+                    if (!IsCurrent(target)) continue;
+                    output.Baseline ??= await _captureBaseline(target, cancellationToken).ConfigureAwait(false);
+                    if (!IsCurrent(target) || Volatile.Read(ref _stopped) != 0) continue;
+                    if (!output.Touched)
+                    {
+                        output.Touched = true;
+                        OwnershipChanged?.Invoke();
+                    }
+                    await _writeColor(target, output.Baseline, color, cancellationToken).ConfigureAwait(false);
                     output.Color = color;
+                }
+                catch (OperationCanceledException) when (target.Service.LightingRetired && !cancellationToken.IsCancellationRequested)
+                {
+                    // A replacement connection will re-arm the frame using the original baseline.
                 }
                 catch (Exception exception) when (IsWriteFailure(exception))
                 {
@@ -294,11 +281,7 @@ public sealed class StudioCoolingPadOutputRouter : IAsyncDisposable
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var targets = _targets();
-            foreach (var key in _outputs.Keys.ToArray())
-            {
-                await RestoreOutputAsync(key, FindTarget(targets, key), cancellationToken).ConfigureAwait(false);
-            }
+            await RestorePendingAsync(_targets(), cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -306,38 +289,36 @@ public sealed class StudioCoolingPadOutputRouter : IAsyncDisposable
         }
     }
 
-    private async Task RestoreOutputAsync(
-        string instanceId, RazerCoolingPadStudioTarget? target, CancellationToken cancellationToken)
+    private async Task RestorePendingAsync(
+        IReadOnlyList<RazerCoolingPadStudioTarget> targets, CancellationToken cancellationToken)
     {
-        if (!_outputs.TryGetValue(instanceId, out var output)) return;
-        output.Color = null;
-        output.Attempted = false;
-        output.LastAttemptTimestamp = 0;
-        if (!output.Touched)
+        foreach (var (key, output) in _outputs.ToArray())
         {
-            _outputs.TryRemove(instanceId, out _);
-            return;
-        }
-        // The pad is offline for now. Keep the baseline so a reconnect or a later
-        // Stop can hand the strip back without overwriting it with black.
-        if (target is null) return;
-        if (!ReferenceEquals(output.Service, target.Service))
-        {
-            _outputs.TryRemove(instanceId, out _);
-            return;
-        }
+            if (!NeedsRestore(output.Target.InstanceId)) continue;
+            var target = targets.FirstOrDefault(live => output.Target.Matches(live.Service));
+            if (!output.Touched || (target is null && output.Target.PhysicalKey is null))
+            {
+                _outputs.TryRemove(key, out _);
+                continue;
+            }
+            if (target is null || !IsCurrent(target)) continue;
 
-        try
-        {
-            if (!output.BaselineCaptured || output.Baseline is not { } baseline)
-                throw new InvalidOperationException(
-                    "The cooling pad lighting state before Studio could not be captured.");
-            await _restoreBaseline(target, baseline, cancellationToken).ConfigureAwait(false);
-            _outputs.TryRemove(instanceId, out _);
-        }
-        catch (Exception exception) when (IsWriteFailure(exception))
-        {
-            RestoreFailed?.Invoke(target.DisplayName, exception);
+            output.Color = null;
+            output.Attempted = false;
+            try
+            {
+                await _restoreBaseline(target, output.Baseline!, cancellationToken).ConfigureAwait(false);
+                _outputs.TryRemove(key, out _);
+                OwnershipChanged?.Invoke();
+            }
+            catch (OperationCanceledException) when (target.Service.LightingRetired && !cancellationToken.IsCancellationRequested)
+            {
+                // Leave the pending restoration attached to this physical pad.
+            }
+            catch (Exception exception) when (IsWriteFailure(exception))
+            {
+                RestoreFailed?.Invoke(target.DisplayName, exception);
+            }
         }
     }
 
@@ -353,7 +334,8 @@ public sealed class StudioCoolingPadOutputRouter : IAsyncDisposable
         }
         finally
         {
-            _gate.Dispose();
+            _outputs.Clear();
+            OwnershipChanged?.Invoke();
         }
     }
 
@@ -370,22 +352,21 @@ public sealed class StudioCoolingPadOutputRouter : IAsyncDisposable
 
     private sealed class Output
     {
-        internal Output(StudioDeviceFrameSource source, RazerCoolingPadService service)
+        internal Output(StudioDeviceFrameSource source, RazerCoolingPadStudioTarget target)
         {
             Source = source;
-            Service = service;
+            Target = target;
         }
 
         internal StudioDeviceFrameSource Source { get; }
-        internal RazerCoolingPadService Service { get; }
+        internal RazerCoolingPadStudioTarget Target { get; }
         internal RazerRgb? Color { get; set; }
         internal long LastAttemptTimestamp { get; set; }
         internal bool Attempted { get; set; }
         internal long LayersVersion { get; set; } = -1;
         internal long WorldGeneration { get; set; } = -1;
         internal RazerCoolingPadStudioBaseline? Baseline { get; set; }
-        internal bool BaselineCaptured { get; set; }
-        internal bool Touched { get; set; }
+        internal volatile bool Touched;
         internal bool ClockStarted { get; set; }
     }
 }

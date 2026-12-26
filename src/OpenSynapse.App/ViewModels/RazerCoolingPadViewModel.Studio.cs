@@ -11,11 +11,11 @@ public sealed partial class RazerCoolingPadViewModel
 {
     internal const string StudioInstanceId = "coolingpad:1532:0F43";
     private const byte StudioStaticEffectId = 0x01;
-    private int _studioOwned;
+    private StudioCoolingPadOutputRouter? _studioRouter;
     private DispatcherQueue? _studioDispatcher;
 
     internal bool HasStudioLighting => _service is not null && _hasLighting;
-    internal bool IsStudioOwned => Volatile.Read(ref _studioOwned) != 0;
+    internal bool IsStudioOwned => _service is { } service && _studioRouter?.Owns(service) == true;
 
     /// <summary>Changes when the pad joins or leaves the Studio device list.</summary>
     internal string StudioSignature => _service is { } service && _hasLighting
@@ -26,16 +26,16 @@ public sealed partial class RazerCoolingPadViewModel
         Func<int, int, StudioEffectInput>? inputProvider = null)
     {
         _studioDispatcher = DispatcherQueue.GetForCurrentThread();
-        return new StudioCoolingPadOutputRouter(
+        return _studioRouter = new StudioCoolingPadOutputRouter(
             GetStudioTargets,
             CaptureStudioBaselineAsync,
             RestoreStudioBaselineAsync,
             WriteStudioColorAsync,
-            inputProvider);
+            inputProvider) { OwnershipChanged = ReportStudioOwnership };
     }
 
     private IReadOnlyList<RazerCoolingPadStudioTarget> GetStudioTargets() =>
-        Volatile.Read(ref _service) is { } service && _hasLighting
+        Volatile.Read(ref _service) is { LightingRetired: false } service && _hasLighting
             ? [new RazerCoolingPadStudioTarget(StudioInstanceId, service, Name)]
             : [];
 
@@ -55,7 +55,6 @@ public sealed partial class RazerCoolingPadViewModel
         RazerRgb color,
         CancellationToken cancellationToken)
     {
-        if (ReferenceEquals(Volatile.Read(ref _service), target.Service)) SetStudioOwned(true);
         var state = await target.Service.SetLightingAsync(
             baseline.BrightnessPercent,
             StudioStaticEffectId,
@@ -78,21 +77,15 @@ public sealed partial class RazerCoolingPadViewModel
             baseline.Rate,
             baseline.Colors.ToArray(),
             cancellationToken).ConfigureAwait(false);
-        if (ReferenceEquals(Volatile.Read(ref _service), target.Service)) SetStudioOwned(false);
         PublishStudioLightingState(target.Service, state);
-    }
-
-    private void SetStudioOwned(bool owned)
-    {
-        var value = owned ? 1 : 0;
-        if (Interlocked.Exchange(ref _studioOwned, value) == value) return;
-        ReportStudioOwnership();
     }
 
     private void ReportStudioOwnership()
     {
         void Report()
         {
+            if (_studioRouter is { IsDisposed: true }) _studioRouter = null;
+            if (_disposed) return;
             OnPropertyChanged(nameof(CanSelectLighting));
             OnPropertyChanged(nameof(CanApplyLighting));
         }

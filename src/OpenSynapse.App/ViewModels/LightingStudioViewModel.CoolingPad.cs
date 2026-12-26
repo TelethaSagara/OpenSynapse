@@ -54,7 +54,6 @@ public sealed partial class LightingStudioViewModel
                     StudioSceneRole.SingleZone, output: true);
         }
 
-        _coolingPadRouter.Update(target =>
-            snapshots.TryGetValue(target.InstanceId, out var layers) ? layers : []);
+        _coolingPadRouter.Update(target => snapshots.GetValueOrDefault(target.InstanceId));
     }
 }
