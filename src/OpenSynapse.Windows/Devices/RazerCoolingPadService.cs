@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using OpenSynapse.Core.Devices;
+using OpenSynapse.Core.Diagnostics;
 using OpenSynapse.Windows.Protocols;
 
 namespace OpenSynapse.Windows.Devices;
@@ -304,8 +305,9 @@ public sealed partial class RazerCoolingPadService
             : null;
         if (fanWrite && hyperBoost != userWrites.IsCancellationRequested)
             throw new InvalidOperationException("Cooling pad fan ownership changed.");
-        _diagnostic?.Invoke(
-            $"cooling pad {label}: size={request[6]}, class=0x{request[7]:X2}, command=0x{request[8]:X2}");
+        if (!lighting || LocalDiagnosticLog.TraceSuccessfulHidRequests)
+            _diagnostic?.Invoke(
+                $"cooling pad {label}: size={request[6]}, class=0x{request[7]:X2}, command=0x{request[8]:X2}");
         try
         {
             var token = linked?.Token ?? cancellationToken;
@@ -317,6 +319,11 @@ public sealed partial class RazerCoolingPadService
         catch (OperationCanceledException) when (fanWrite && !hyperBoost && userWrites.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         {
             throw new InvalidOperationException("HyperBoost took control of the cooling pad fan.");
+        }
+        catch (Exception error) when (lighting && !LightingRetired && IsExpected(error))
+        {
+            _diagnostic?.Invoke($"cooling pad {label} failed: class=0x{request[7]:X2}, command=0x{request[8]:X2}: {error.Message}");
+            throw;
         }
     }
 
